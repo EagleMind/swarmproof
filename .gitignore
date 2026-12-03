@@ -17,3 +17,6 @@ loadtest-results.json
 .dht-index.db-shm
 
 worker/.wrangler/
+
+# npm pack output, produced when verifying what a release ships.
+*.tgz

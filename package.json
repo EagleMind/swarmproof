@@ -33,7 +33,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "swarmproof": "./server.js"
+    "swarmproof": "server.js"
   },
   "files": [
     "index.js",
