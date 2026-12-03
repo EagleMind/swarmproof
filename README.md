@@ -13,6 +13,10 @@ instead of trusting a seeder count that nothing ever checked.**
 
 ---
 
+Your download manager finds out a torrent is dead an hour after it grabbed it,
+when the transfer still has not moved. This finds out in about a second,
+before.
+
 ## See it in ten seconds
 
 ```bash
@@ -121,7 +125,7 @@ runs it is the address in every swarm a caller asks about, and that is not a
 liability worth carrying for a demo. Run your own — it is one command and it
 has no ceilings.
 
-Three ways in, depending on whether you want a process or a dependency.
+### Run it
 
 ```bash
 npx swarmproof
@@ -131,22 +135,26 @@ npx swarmproof
 docker run -p 8080:8080 -v swarmproof-state:/app/state ghcr.io/eaglemind/swarmproof
 ```
 
-```bash
-npm install swarmproof
-```
-
-The container binds `0.0.0.0` because loopback inside a container is
-unreachable from outside it. That is the one case where the public-bind guard
-is pre-answered for you; everything in front of it is still yours to put
-there. The volume matters more than it looks — both caches are written
-relative to the working directory, so mounting anything other than
-`/app/state` silently persists nothing.
-
-Use it as a service, or as a library. Both are first class.
+Or from a clone, which is what you want anyway for the benchmarks, the crawler
+and the test harnesses — none of those ship in the published package:
 
 ```bash
-npm start
+npm install && npm start
 ```
+
+Either way the engine is on `:8080`, and there is no authentication. That is
+deliberate: a token on a loopback service is friction with nothing behind it.
+Exposing it takes one explicit flag, `ENGINE_HOST=0.0.0.0
+ENGINE_ALLOW_PUBLIC=1`, because a public bind is a torrent client anyone who
+finds the port can drive — they pick the infohash, your address joins the swarm.
+
+The container has that flag pre-set, since loopback inside a container is
+unreachable from outside it; what goes in front of it is still yours to put
+there. Its volume matters more than it looks — both caches are written relative
+to the working directory, so mounting anything other than `/app/state` silently
+persists nothing.
+
+### Ask it something
 
 ```bash
 curl -X POST localhost:8080/v1/assess \
@@ -201,29 +209,21 @@ Only the third is evidence. A candidate the budget never reached is scored on
 ranking alone and is never `refuted` — otherwise the cheapest way to discredit
 a healthy swarm would be to pass a budget too small to reach it.
 
-Or in Node:
-
-```js
-const scout = await SwarmScout.create()
-const [best] = await scout.assess(candidates)   // verdict, meta, score
-```
-
 Full contract in the OpenAPI 3.1 spec at
 [`worker-docs/src/openapi.js`](worker-docs/src/openapi.js) — hand-written, and
-servable with `npm run docs:dev` if you want it rendered.
+servable with `npm run docs:dev` if you want it rendered. The same capabilities
+are available in-process; see [As a library](#as-a-library) below.
 
-No authentication — it binds loopback and holds nothing private. Exposing it
-takes `ENGINE_HOST=0.0.0.0 ENGINE_ALLOW_PUBLIC=1`, deliberately explicit,
-because a public bind is a torrent client anyone who finds the port can drive.
+### Everything in the clone
 
 | Command | What it does |
 |---|---|
+| `npm run test:score` | Scoring and shared-health invariants. Offline, about a second |
 | `npm run prove-it` | The demonstration above, against the live network |
 | `npm start` | The engine as an HTTP service on `:8080` |
-| `npm run e2e` | Exercise the deployed API end to end, with a full wire trace |
 | `npm run demo` | Rank the example candidates and stream the winner |
+| `npm run e2e` | Exercise a running engine over HTTP, with a full wire trace (`-- --api <url>`; defaults to localhost) |
 | `npm run crawl` | Run the BEP 51 crawler (`-- --stats`, `-- --search "…"`) |
-| `npm run test:score` | Scoring and shared-health invariants, offline and fast |
 | `npm run smoke` | End-to-end: rank → stream → exercise Range requests and seeking |
 | `npm run bench` | Scenario matrix + rank-accuracy harness (`-- --api <url>`) |
 | `npm run loadtest` | Synthetic clients against the control plane |
@@ -235,14 +235,21 @@ because a public bind is a torrent client anyone who finds the port can drive.
 
 ## As a library
 
+```bash
+npm install swarmproof
+```
+
 The HTTP routes are documented in full in
 [`worker-docs/src/openapi.js`](worker-docs/src/openapi.js). This is the other
 half: the same capabilities inside a Node process, which is what
 [`server.js`](server.js) itself calls.
 
+Importing the package opens no socket, reads no cache and starts no DHT —
+`SwarmScout.create()` is the only thing that builds an engine, and `destroy()`
+is what lets your process exit.
+
 ```js
-import SwarmScout from 'swarmproof'          // or './swarmScout.js'
-import { parseInput } from './catalog.js'
+import SwarmScout, { parseInput } from 'swarmproof'
 
 const scout = await SwarmScout.create()
 
@@ -259,13 +266,12 @@ scout.destroy()
 
 `assess(candidates, opts)` is the twin of `POST /v1/assess` and takes the same
 options — `verify` (default `true`), `maxPeers` (`40`), `concurrency` (`6`),
-`deadlineMs` (`20000`, `0` disables), `budgetMs` (`0` here, i.e. off, where
-the HTTP route defaults it to `30000`) — plus one the HTTP API cannot
-expose: a
-`table` you pass across calls so learned address liveness is shared.
+`deadlineMs` (`20000`, `0` disables), and `budgetMs` (`0` here, meaning off,
+where the HTTP route defaults it to `30000`) — plus one the HTTP API cannot
+expose: a `table` you pass across calls so learned address liveness is shared.
 
 ```js
-import { PeerTable } from './peerTable.js'
+import { PeerTable } from 'swarmproof'
 
 const table = new PeerTable()                 // reuse for the whole sweep
 await scout.assess(batchOne, { table })
@@ -670,7 +676,9 @@ time-to-ready.
 
 | File | Role |
 |---|---|
+| [`index.js`](index.js) | Package entry point. Re-exports only, no side effects |
 | [`swarmScout.js`](swarmScout.js) | Parallel probe, weighted scoring, `assess()` verdicts |
+| [`score.js`](score.js) | The ranking weights, shared by the probed and shared-health paths |
 | [`streamServer.js`](streamServer.js) | WebTorrent + HTTP Range server, playhead prioritisation, stall failover |
 | [`dhtCrawler.js`](dhtCrawler.js) | BEP 51 sampling, `get_peers`, name resolution, SQLite index |
 | [`metainfo.js`](metainfo.js) | BEP 9 metadata over a raw TCP wire |
@@ -684,6 +692,11 @@ time-to-ready.
 | [`server.js`](server.js) | The HTTP API: assess, probe, play, stream |
 | [`worker/src/index.js`](worker/src/index.js) | The Worker: health cache, node pool, cron aggregator, DO coalescer |
 | [`worker-docs/src/openapi.js`](worker-docs/src/openapi.js) | OpenAPI 3.1 spec, served by its own Worker |
+
+Test harnesses: [`score-invariants`](tools/score-invariants.mjs) (offline, the
+only one that does not need the network), [`prove-it`](tools/prove-it.mjs),
+[`dead-magnet-test`](tools/dead-magnet-test.mjs),
+[`real-world-test`](tools/real-world-test.mjs), [`smoke-test`](tools/smoke-test.mjs).
 
 Measurement tools: [`crawl-bench`](tools/crawl-bench.mjs) (names/min and stage
 conversion), [`peer-yield`](tools/peer-yield.mjs) (direct `get_peers` versus
@@ -799,8 +812,8 @@ bc1qwm633v8fydc0yatxf7mqlyfey7tetzzp94egmt
 
 - **A catalogue or an indexer client.** This layer answers "which of these
   swarms is alive", never "what exists" or "who has it". `candidates` in
-  [`index.js`](index.js) and `PRESETS` in [`catalog.js`](catalog.js) are
-  fixtures — Blender Foundation open movies whose relative health is known in
+  [`tools/demo.mjs`](tools/demo.mjs) and `PRESETS` in
+  [`catalog.js`](catalog.js) are fixtures — Blender Foundation open movies whose relative health is known in
   advance, so a ranking that disagrees is a bug in the scorer rather than a
   quiet swarm.
 - **Peer lists in the control plane.** A DHT routing node is infrastructure; a
