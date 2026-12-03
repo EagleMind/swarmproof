@@ -17,6 +17,12 @@ Your download manager finds out a torrent is dead an hour after it grabbed it,
 when the transfer still has not moved. This finds out in about a second,
 before.
 
+Three documents, depending on what you came for:
+[**VERDICTS**](VERDICTS.md) is the availability model on its own, protocol-agnostic.
+[**MEASUREMENTS**](MEASUREMENTS.md) is what the live network turned out to be like,
+and the six things it contradicted. [**ARCHITECTURE**](ARCHITECTURE.md) is how this
+is built.
+
 ## See it in ten seconds
 
 ```bash
@@ -75,7 +81,8 @@ sorts below `claimed`, because having looked and found nothing is a worse
 sign than not having looked.
 
 Results sort by verdict tier first and score second, so nothing unproven can
-outrank something proven.
+outrank something proven. The model is written up on its own, free of this
+implementation, in [`VERDICTS.md`](VERDICTS.md).
 
 > **`score` orders candidates. It never establishes that one is alive.** It
 > weights tracker claims heavily and those are unverifiable by construction.
@@ -399,7 +406,9 @@ node tools/real-world-test.mjs
 ## Benchmarks
 
 Measured against the live BitTorrent network from one machine. No figure here
-is estimated. Reproduce with `npm run bench` and `node tools/crawl-bench.mjs`.
+is estimated. The narrative version, including the measurements that
+contradicted what I expected, is in [`MEASUREMENTS.md`](MEASUREMENTS.md).
+Reproduce with `npm run bench` and `node tools/crawl-bench.mjs`.
 
 ### Time to decision
 
