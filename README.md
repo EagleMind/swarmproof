@@ -121,9 +121,26 @@ runs it is the address in every swarm a caller asks about, and that is not a
 liability worth carrying for a demo. Run your own — it is one command and it
 has no ceilings.
 
+Three ways in, depending on whether you want a process or a dependency.
+
 ```bash
-npm install
+npx swarmproof
 ```
+
+```bash
+docker run -p 8080:8080 -v swarmproof-state:/app/state ghcr.io/eaglemind/swarmproof
+```
+
+```bash
+npm install swarmproof
+```
+
+The container binds `0.0.0.0` because loopback inside a container is
+unreachable from outside it. That is the one case where the public-bind guard
+is pre-answered for you; everything in front of it is still yours to put
+there. The volume matters more than it looks — both caches are written
+relative to the working directory, so mounting anything other than
+`/app/state` silently persists nothing.
 
 Use it as a service, or as a library. Both are first class.
 
@@ -143,6 +160,46 @@ curl -X POST localhost:8080/v1/assess \
   "observed": { "peers": 121, "dhtCount": 202 },
   "meta": { "name": "Sintel", "size": 129302391, "files": 11 } }
 ```
+
+### Batches, and the budget that bounds them
+
+Up to 100 candidates per request — newline-separated in `input`, or an array
+in `candidates`. Over that it refuses rather than truncating, because a
+truncated batch is indistinguishable from a complete answer.
+
+Two different limits, and conflating them is how a sweep becomes a five-minute
+request:
+
+| | bounds | default |
+|---|---|---|
+| `deadlineMs` | one candidate's verification | `20000` |
+| `budgetMs` | the whole request's verification phase | `30000` |
+
+`deadlineMs` alone does not bound the call. At the defaults, 100 candidates
+six at a time is a worst case of about five and a half minutes. `budgetMs` is
+wall-clock across the phase: candidates verify best-first, and whatever it
+does not reach comes back **unverified rather than dead**.
+
+```json
+{ "verification": { "complete": false, "attempted": 1,
+                    "skippedForBudget": 3, "budgetMs": 1 },
+  "candidates": [ { "label": "Sintel", "verdict": "reachable",
+                    "verifyAttempted": false, "verifySkipped": "budget",
+                    "refuted": false, "score": 4597 } ] }
+```
+
+Read `verification.complete` before you read the candidates. Three states look
+alike in the verdict alone and must not be collapsed:
+
+| | what happened |
+|---|---|
+| `verifyAttempted: false`, `verifySkipped: "budget"` | never asked |
+| `verifyTimedOut: true` | asked, ran out of time |
+| `refuted: true` | asked a real sample, none had it |
+
+Only the third is evidence. A candidate the budget never reached is scored on
+ranking alone and is never `refuted` — otherwise the cheapest way to discredit
+a healthy swarm would be to pass a budget too small to reach it.
 
 Or in Node:
 
@@ -166,6 +223,7 @@ because a public bind is a torrent client anyone who finds the port can drive.
 | `npm run e2e` | Exercise the deployed API end to end, with a full wire trace |
 | `npm run demo` | Rank the example candidates and stream the winner |
 | `npm run crawl` | Run the BEP 51 crawler (`-- --stats`, `-- --search "…"`) |
+| `npm run test:score` | Scoring and shared-health invariants, offline and fast |
 | `npm run smoke` | End-to-end: rank → stream → exercise Range requests and seeking |
 | `npm run bench` | Scenario matrix + rank-accuracy harness (`-- --api <url>`) |
 | `npm run loadtest` | Synthetic clients against the control plane |
@@ -201,7 +259,9 @@ scout.destroy()
 
 `assess(candidates, opts)` is the twin of `POST /v1/assess` and takes the same
 options — `verify` (default `true`), `maxPeers` (`40`), `concurrency` (`6`),
-`deadlineMs` (`20000`, `0` disables) — plus one the HTTP API cannot expose: a
+`deadlineMs` (`20000`, `0` disables), `budgetMs` (`0` here, i.e. off, where
+the HTTP route defaults it to `30000`) — plus one the HTTP API cannot
+expose: a
 `table` you pass across calls so learned address liveness is shared.
 
 ```js

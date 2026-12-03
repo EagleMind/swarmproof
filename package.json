@@ -12,16 +12,57 @@
   ],
   "author": "Hassen Ben Mbarek",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/EagleMind/swarmproof.git"
+  },
+  "homepage": "https://github.com/EagleMind/swarmproof#readme",
+  "bugs": {
+    "url": "https://github.com/EagleMind/swarmproof/issues"
+  },
   "type": "module",
   "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./score": "./score.js",
+    "./catalog": "./catalog.js",
+    "./metainfo": "./metainfo.js",
+    "./peerTable": "./peerTable.js",
+    "./streamServer": "./streamServer.js",
+    "./crawler": "./dhtCrawler.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "swarmproof": "./server.js"
+  },
+  "files": [
+    "index.js",
+    "server.js",
+    "env.js",
+    "swarmScout.js",
+    "streamServer.js",
+    "dhtCrawler.js",
+    "catalog.js",
+    "metainfo.js",
+    "peerTable.js",
+    "peerCache.js",
+    "peerSources.js",
+    "cloudCache.js",
+    "contentFilter.js",
+    "locality.js",
+    "score.js",
+    "rules/banned-keywords.json",
+    "ARCHITECTURE.md"
+  ],
   "engines": {
     "node": ">=18"
   },
   "scripts": {
     "start": "node server.js",
-    "demo": "node index.js",
+    "demo": "node tools/demo.mjs",
     "crawl": "node tools/crawl.mjs",
     "smoke": "node tools/smoke-test.mjs",
+    "test:score": "node tools/score-invariants.mjs",
     "check-bootstrap": "node tools/check-bootstrap.mjs",
     "bench": "node tools/benchmark.mjs",
     "loadtest": "node tools/loadtest.mjs",

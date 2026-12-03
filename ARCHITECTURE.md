@@ -315,6 +315,28 @@ client answered from shared health (and so never ran a lookup) or its
 1500ms DHT window closed before peers arrived — measured: Sintel returned
 its first DHT peer at 430ms, Big Buck Bunny took 3378ms.
 
+An observation where *all three* fields are zero is discarded outright
+rather than stored. It establishes nothing — a failed scrape, a firewalled
+DHT and a genuinely dead swarm are the same three zeros — and storing it
+is actively worse than storing nothing, because a missing key makes the
+client probe locally (~900ms) while a zeroed key makes every client behind
+it confidently wrong for the life of the TTL. The guard is unconditional,
+and the conditional versions all fail the same way: one that needs a `prev`
+leaves the first write to a key unprotected, and one that needs `prev` to
+hold a non-zero field lets a key written before the fix be refreshed by
+every later zero report, so it never reaches its TTL at all.
+
+Clients hold the same rule on their own side, twice over: `_reportHealth`
+does not send an all-zero observation upstream, and `_coversAll` refuses to
+short-circuit a local probe on an all-zero entry — a client cannot assume
+the control plane it is talking to has been deployed since the fix, and
+keys written before it live out their TTL.
+
+`node tools/score-invariants.mjs` asserts all of this offline. Both defects
+it covers were found by reading rather than by a failing test, because
+every other harness here depends on the live network and could not fail
+reliably enough to be a gate.
+
 ### Negative caching
 
 `GET /v1/health` caches only *complete* answers. Caching misses for 60s

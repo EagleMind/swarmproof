@@ -1,89 +1,49 @@
 'use strict'
 
-import SwarmScout from './swarmScout.js'
-import StreamServer from './streamServer.js'
-
 /**
- * Example end-to-end usage.
+ * Package entry point.
  *
- * `candidates` would come from wherever *you* legitimately source
- * content metadata (your own indexer of licensed/owned/public-domain
- * content, a user-supplied magnet link, etc.) — this module doesn't
- * care where they came from, only how to pick the healthiest one.
+ * Re-exports only. Importing this must not open a socket, read a cache or
+ * start a DHT — it used to be the demo, so `import SwarmScout from
+ * 'swarmproof'` ran a three-candidate ranking and started streaming Sintel
+ * as a side effect of the import. The demo now lives in `tools/demo.mjs`
+ * (`npm run demo`), which is where a thing with side effects belongs.
  *
- * The three below are Blender Foundation open movies (CC-BY) — freely
- * redistributable, so they're safe to develop against. Note they are
- * three *different films*, not three releases of one title: that's fine
- * for exercising the ranking machinery, but in production a candidate
- * set should be alternate releases of the SAME content, since failover
- * assumes any candidate is an acceptable substitute for the others.
+ * Nothing here constructs anything. `SwarmScout.create()` is the entry to
+ * the engine and is deliberately async; see its constructor for why.
  *
- * Tracker list is restricted to ones measured as live from this machine.
- * Deliberately omitted:
- *   tracker.openbittorrent.com:6969 - never answered, burned the full 8s
- *   tracker.gbitt.info              - HTTPS scrape failed immediately
+ *   import SwarmScout, { parseInput, PeerTable } from 'swarmproof'
+ *
+ *   const scout = await SwarmScout.create()
+ *   const [best] = await scout.assess([parseInput(magnet)])
+ *   scout.destroy()
  */
-const TRACKERS = [
-  'udp://tracker.opentrackr.org:1337/announce',
-  'udp://explodie.org:6969/announce',
-  'udp://open.demonii.com:1337/announce',
-  'udp://tracker.torrent.eu.org:451/announce'
-]
 
-function candidate (label, infoHash) {
-  return {
-    label,
-    infoHash,
-    magnetURI: `magnet:?xt=urn:btih:${infoHash}&dn=${encodeURIComponent(label)}` +
-      TRACKERS.map(t => `&tr=${encodeURIComponent(t)}`).join(''),
-    trackers: TRACKERS
-  }
-}
+import SwarmScout from './swarmScout.js'
 
-async function main () {
-  const candidates = [
-    candidate('Sintel', '08ada5a7a6183aae1e09d831df6748d566095a10'),
-    candidate('Big Buck Bunny', 'dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c'),
-    candidate('Cosmos Laundromat', 'c9e15763f722f23e98a29decdfae341b98d53056')
-  ]
+export default SwarmScout
+export { SwarmScout }
 
-  // SwarmScout.create() is async because a *cold* client (no DHT nodes on
-  // disk) can profitably wait ~1 RTT for shared bootstrap nodes. A warm
-  // client never waits — see the constructor.
-  const scout = await SwarmScout.create()
-  if (scout.cloud.enabled) console.log(`Control plane: ${scout.cloud.endpoint}`)
+/** Streaming is a separate object: ranking decides, this plays bytes. */
+export { default as StreamServer } from './streamServer.js'
 
-  // Note there is no `await scout.ready()` here.
-  //
-  // rank() waits for the DHT only on the path that actually needs it. When
-  // shared health covers every candidate it answers without touching the
-  // DHT at all, and bootstrap continues in the background — which is the
-  // whole point of the control plane. Blocking on ready() first would
-  // hand back the 2.5-5s it exists to avoid.
-  const t0 = Date.now()
-  console.log('Scoring candidates...')
-  const ranked = await scout.rank(candidates)
-  console.log(`Decision in ${Date.now() - t0}ms:`)
-  ranked.forEach(r => console.log(`  ${(r.label || r.infoHash).padEnd(20)} score=${String(r.score).padStart(6)} [${r.source}]`, r.sources))
+/** Candidate construction from a magnet link or a bare 40-char infohash. */
+export { parseInput, makeCandidate, PRESETS, TRACKERS } from './catalog.js'
 
-  const server = new StreamServer()
-  const port = await server.listen()
-  await server.play(ranked)
+/** Address liveness, reusable across calls — pass as `opts.table`. */
+export { PeerTable } from './peerTable.js'
 
-  console.log(`\nStreaming "${server.file.name}" (${(server.file.length / 1e6).toFixed(1)} MB)`)
-  console.log(`Streaming at: http://localhost:${port}/`)
-  console.log('(point a <video> tag, mpv, or VLC network stream at that URL)')
+/** Verify one candidate directly: SHA1(info) is checked against the hash. */
+export { fetchFromAny } from './metainfo.js'
 
-  scout.ready().then(up => console.log(`[scout] DHT ${up ? 'ready' : 'unavailable'} (background)`))
+/** The ranking weights, shared by the probed and shared-health paths. */
+export {
+  scoreHealth,
+  establishesNothing,
+  SEEDER_WEIGHT,
+  LEECHER_WEIGHT,
+  PEER_WEIGHT
+} from './score.js'
 
-  process.on('SIGINT', async () => {
-    await server.destroy()
-    scout.destroy()
-    process.exit(0)
-  })
-}
-
-main().catch(err => {
-  console.error(err)
-  process.exit(1)
-})
+/** Gates what may be persisted by the crawler. Ported from bitmagnet (MIT). */
+export { ContentFilter, compileKeyword, compileKeywords } from './contentFilter.js'

@@ -199,13 +199,33 @@ async function getHealth (url, env, ctx) {
  * answered from shared health (so never ran a lookup) or its 1500ms DHT
  * window closed early.
  *
+ * An all-zero report is not an observation at all, and may never create an
+ * entry. The guard below used to need a `prev` to protect, which left the
+ * first write to a key unguarded: one client whose scrape failed and whose
+ * DHT window closed early stored 0/0/0 as `confidence: fresh`, that entry
+ * satisfied the client-side coverage check, and every later client then
+ * ranked the hash at zero *from shared state without probing* until the
+ * 900s TTL expired. One client's failed probe blanked a healthy torrent for
+ * everyone, and nothing re-probed it in the meantime to notice.
+ *
+ * Storing nothing is strictly better: a missing key makes clients probe
+ * locally (~900ms, see `_coversAll` in swarmScout.js), while a zeroed key
+ * makes them confidently wrong for fifteen minutes.
+ *
+ * The rule is unconditional, and the conditional versions are all wrong in
+ * the same direction. Guarding on `prev` leaves the first write unprotected.
+ * Guarding on `prev` having a non-zero field leaves a key written before
+ * this fix to be refreshed by every subsequent zero report, so it never
+ * reaches its TTL and the poisoning becomes permanent rather than
+ * fifteen-minute. There is no case where writing three zeros helps: the
+ * report carries no information to store.
+ *
  * Returns null when the report should be discarded entirely.
  */
 function mergeHealth (prev, obs, now) {
   const { seeders, leechers, dhtPeerCount } = obs
 
-  const zeroed = seeders === 0 && leechers === 0 && dhtPeerCount === 0
-  if (zeroed && prev && (prev.seeders > 0 || prev.dhtPeerCount > 0)) return null
+  if (seeders === 0 && leechers === 0 && dhtPeerCount === 0) return null
 
   return {
     seeders: seeders || prev?.seeders || 0,
@@ -651,4 +671,4 @@ function json (obj, status = 200) {
   })
 }
 
-export { isPublicIPv4, aggregateNodes }
+export { isPublicIPv4, aggregateNodes, mergeHealth }

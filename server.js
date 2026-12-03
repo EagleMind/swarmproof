@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 'use strict'
 
 // Must come first: it populates process.env for the imports below.
@@ -22,6 +23,27 @@ import { parseInput, PRESETS, makeCandidate } from './catalog.js'
  */
 
 const PORT = Number(process.env.ENGINE_PORT || 8080)
+
+/**
+ * Candidates accepted in one request.
+ *
+ * A bound rather than a preference: every candidate opens real TCP
+ * connections to strangers, so an unbounded batch is an unbounded number of
+ * sockets held by one request. Callers with more than this have a sweep,
+ * not a query, and should page — which also lets them stop early.
+ */
+const MAX_CANDIDATES = 100
+
+/**
+ * Default wall-clock budget for the verification phase of /v1/assess.
+ *
+ * `deadlineMs` bounds one candidate; this bounds the request. Without it a
+ * 100-candidate batch at the default 20s deadline and concurrency 6 is a
+ * worst case of about five and a half minutes, which no HTTP client in
+ * front of this will wait for. Whatever the budget does not reach comes
+ * back with `verifyAttempted: false` rather than looking dead.
+ */
+const DEFAULT_BUDGET_MS = 30_000
 
 /**
  * No authentication. Deliberate: this is an open tool, and a token on a
@@ -101,6 +123,17 @@ function toCandidates (body) {
   return lines.map(parseInput)
 }
 
+/** Reject an oversized batch rather than silently truncating it. */
+function capped (candidates) {
+  if (candidates.length > MAX_CANDIDATES) {
+    throw new Error(
+      `${candidates.length} candidates; at most ${MAX_CANDIDATES} per request. ` +
+      'Page through them — each candidate opens real connections, and a ' +
+      'truncated batch would look like a complete answer.')
+  }
+  return candidates
+}
+
 function json (res, code, body) {
   const payload = JSON.stringify(body, null, 2)
   res.writeHead(code, {
@@ -132,6 +165,13 @@ function view (r) {
     meta: r.meta ?? null,
     verifyMs: r.verifyMs ?? null,
     verifyTimedOut: r.verifyTimedOut ?? null,
+    // Three different reasons a candidate can be unverified, and collapsing
+    // them is how an unasked candidate gets rendered as a dead one:
+    //   verifyAttempted false + verifySkipped 'budget'  never asked
+    //   verifyTimedOut true                             asked, ran out of time
+    //   refuted true                                    asked, none had it
+    verifyAttempted: r.verifyAttempted ?? null,
+    verifySkipped: r.verifySkipped ?? null,
     error: r.sources?.error ?? null
   }
 }
@@ -180,25 +220,37 @@ const server = http.createServer(async (req, res) => {
     /** Rank AND verify. The one most callers want. */
     if (url.pathname === '/v1/assess' && req.method === 'POST') {
       const body = await readBody(req)
-      const candidates = toCandidates(body)
+      const candidates = capped(toCandidates(body))
       const s = await getScout()
+      const budgetMs = body.budgetMs === undefined ? DEFAULT_BUDGET_MS : Number(body.budgetMs)
       const t0 = Date.now()
       const assessed = await s.assess(candidates, {
         verify: body.verify !== false,
         maxPeers: Number(body.maxPeers) || 40,
         deadlineMs: body.deadlineMs === undefined ? 20000 : Number(body.deadlineMs),
+        budgetMs,
         concurrency: Number(body.concurrency) || 6,
         table: peerTable
       })
+      // A partial answer has to be visible as partial. A caller that reads
+      // only `candidates` and finds nothing verified cannot otherwise tell
+      // "none of these are real" from "the budget ran out at number six".
+      const skipped = assessed.filter(a => a.verifySkipped === 'budget').length
       return json(res, 200, {
         elapsedMs: Date.now() - t0,
+        verification: {
+          complete: skipped === 0,
+          attempted: assessed.filter(a => a.verifyAttempted).length,
+          skippedForBudget: skipped,
+          budgetMs
+        },
         candidates: assessed.map(view)
       })
     }
 
     /** Rank only: no metadata fetch, so ~900ms instead of seconds. */
     if (url.pathname === '/v1/probe' && req.method === 'POST') {
-      const candidates = toCandidates(await readBody(req))
+      const candidates = capped(toCandidates(await readBody(req)))
       const s = await getScout()
       const t0 = Date.now()
       const ranked = await s.rank(candidates)
@@ -240,7 +292,7 @@ const server = http.createServer(async (req, res) => {
       error: 'not found',
       endpoints: [
         'GET  /healthz',
-        'POST /v1/assess   { input | candidates | presets }',
+        'POST /v1/assess   { input | candidates | presets } + verify, maxPeers, deadlineMs, budgetMs, concurrency',
         'POST /v1/probe    { input | candidates | presets }',
         'POST /v1/play     { input | candidates | presets }',
         'GET  /v1/status',

@@ -6,6 +6,7 @@ import PeerCache from './peerCache.js'
 import CloudCache from './cloudCache.js'
 import { createPeerSource } from './peerSources.js'
 import { weightedPeerCount, meanLocality } from './locality.js'
+import { scoreHealth, establishesNothing } from './score.js'
 import { fetchFromAny } from './metainfo.js'
 import { PeerTable } from './peerTable.js'
 
@@ -379,7 +380,6 @@ export default class SwarmScout {
     return scored
   }
 
-  /** True when shared health has a fresh entry for every candidate. */
   /**
    * True only when shared health can answer for *every* candidate, freshly.
    *
@@ -395,6 +395,16 @@ export default class SwarmScout {
    * trusts a stale reading promotes a dead candidate and pays a stall cycle
    * to find out. When in doubt, probing locally costs ~900ms; being wrong
    * costs a playback stall.
+   *
+   * An all-zero entry is treated as no entry. Zero means "not observed"
+   * here, never "empty" — a failed scrape and a dead swarm produce the same
+   * three zeros, and the control plane cannot tell them apart either. An
+   * entry carrying nothing but zeros therefore establishes nothing, and
+   * short-circuiting a local probe on it is how one client's failed scrape
+   * used to blank a healthy torrent for every client behind it. The Worker
+   * no longer stores these (see `mergeHealth`), but keys written before that
+   * fix live out their TTL, and a client cannot assume the control plane it
+   * is talking to has been deployed since.
    */
   _coversAll (shared, hashes) {
     const now = Date.now()
@@ -402,14 +412,24 @@ export default class SwarmScout {
       const e = shared[h.toLowerCase()]
       if (!e) return false
       if (e.confidence === 'stale') return false
+      if (establishesNothing(e)) return false
       return now - e.ts < SHARED_HEALTH_MAX_AGE_MS
     })
   }
 
   /**
-   * Build a ranking purely from shared health, using the same weights as
-   * a local probe so the two are directly comparable — the benchmark's
-   * rank-inversion metric depends on that.
+   * Build a ranking purely from shared health.
+   *
+   * The weights come from the same `scoreHealth` the local probe uses, so
+   * the two paths cannot drift apart — `rank()` returns a mix of both and
+   * the benchmark's rank-inversion metric is meaningless if a seeder is
+   * worth a different amount depending on which path answered.
+   *
+   * What differs is the evidence, not the weighting. A local probe holds
+   * peer addresses and weights them by locality; shared health holds a bare
+   * count, because the control plane deliberately stores no peer lists, so
+   * it passes the neutral locality and gets the flat formula. That is the
+   * honest reading of what it knows, not an approximation of the other path.
    */
   _rankFromShared (candidates, shared) {
     const scored = candidates.map(c => {
@@ -420,7 +440,11 @@ export default class SwarmScout {
         magnetURI: c.magnetURI,
         label: c.label,
         trackers: c.trackers,
-        score: e.seeders * 10 + e.dhtPeerCount * 4 + e.leechers * 1,
+        score: Math.round(scoreHealth({
+          seeders: e.seeders,
+          leechers: e.leechers,
+          peerWeight: e.dhtPeerCount
+        })),
         // Peers still come from this machine's own cache, never from the
         // control plane — it deliberately stores no peer lists.
         peers: cached?.peers || [],
@@ -467,6 +491,13 @@ export default class SwarmScout {
         leechers: r.sources.leechers || 0,
         dhtPeerCount: r.sources.dhtCount || 0
       }))
+      // Never report an observation that establishes nothing. Our scrape
+      // failing and the swarm being empty produce identical zeros, and this
+      // client cannot tell which it saw — so it has nothing to contribute.
+      // The Worker discards these on arrival too; dropping them here keeps
+      // a local misconfiguration (no trackers reachable, DHT firewalled)
+      // from spending a request per candidate to say nothing.
+      .filter(r => !establishesNothing(r))
     if (reports.length) this.cloud.reportHealth(reports)
   }
 
@@ -515,7 +546,7 @@ export default class SwarmScout {
     // which keeps public-internet behaviour identical to before.
     const locality = meanLocality(dhtPeers)
 
-    let score = (seeders * 10 + leechers * 1) * locality + peerWeight * 4
+    let score = scoreHealth({ seeders, leechers, peerWeight, locality })
 
     // A candidate we already know was healthy recently gets a small
     // boost — breaks ties in favor of "known good," and lets the
@@ -759,13 +790,22 @@ export default class SwarmScout {
    * @param {object} [opts]
    * @param {boolean} [opts.verify=true] - false makes this rank() plus a verdict
    * @param {number} [opts.maxPeers=40] - peers to try per candidate
-   * @param {number} [opts.deadlineMs=20000] - overall verification budget; 0 disables
+   * @param {number} [opts.deadlineMs=20000] - verification budget *per
+   *        candidate*; 0 disables. This is not the cost of the call: with
+   *        `concurrency` candidates verifying at a time, a batch of N costs
+   *        up to `ceil(N / concurrency) * deadlineMs`. Use `budgetMs` to
+   *        bound the call itself.
+   * @param {number} [opts.budgetMs=0] - wall-clock budget for the whole
+   *        verification phase; 0 disables. Once spent, the candidates that
+   *        have not started verifying are returned unverified and flagged
+   *        `verifyAttempted: false` rather than being reported as dead.
    * @param {number} [opts.concurrency=6] - peers tried at once per candidate
    * @param {PeerTable} [opts.table] - reuse across calls to skip known-dead addresses
    * @returns {Promise<Array>} ranked entries, each with verdict/verified/meta
    */
   async assess (candidates, {
-    verify = true, maxPeers = 40, deadlineMs = 20_000, concurrency = 6, table = null
+    verify = true, maxPeers = 40, deadlineMs = 20_000, budgetMs = 0,
+    concurrency = 6, table = null
   } = {}) {
     // Shared health can answer a *ranking* without touching the DHT, and for
     // rank() that is the whole point. For verification it is worse than
@@ -789,17 +829,34 @@ export default class SwarmScout {
     // learns about a dead peer saves the next one a connection.
     const shared = table || new PeerTable()
 
+    // The budget clock starts *after* ranking, because ranking is not
+    // optional and cannot be skipped: charging it to the verification
+    // budget would mean a tight budget returned nothing verified while
+    // reporting that it had spent its time verifying.
+    //
+    // Candidates are already sorted best-first, and Promise.all preserves
+    // that order while starting them in order too, so a budget that runs
+    // out drops the candidates least likely to be the answer.
+    const verifyStartedAt = Date.now()
+    const budgetLeft = () => budgetMs <= 0 || Date.now() - verifyStartedAt < budgetMs
+
     const assessed = await Promise.all(ranked.map(async r => {
       const peers = r.peers || []
       let meta = null
       let verifyMs = null
+      let outOfBudget = false
 
       // Peers first, in parallel across candidates. Within one candidate
       // fetchFromAny stays sequential — peers for a single hash are highly
       // correlated, so racing them mostly multiplies connections to a dead
       // swarm.
       let timedOut = false
-      if (verify && peers.length) {
+      if (verify && peers.length && !budgetLeft()) {
+        // Not a failure, and emphatically not evidence: we never asked.
+        // Reported through `verifyAttempted` below so a caller sweeping on
+        // a schedule can re-queue these rather than counting them.
+        outOfBudget = true
+      } else if (verify && peers.length) {
         const t0 = Date.now()
         // Bounded, because the peer loop is sequential and each dead address
         // costs its connect deadline — 40 peers is a worst case of ~48s,
@@ -808,10 +865,15 @@ export default class SwarmScout {
         // unverified rather than held onto; the peers keep their own
         // per-connection timeouts and wind down on their own.
         const attempt = fetchFromAny(r.infoHash, peers, { maxPeers, table: shared, concurrency })
-        meta = deadlineMs > 0
+        // Never run past the overall budget: a candidate that starts with
+        // 2s left does not get the full per-candidate deadline, or the
+        // budget would be advisory rather than a bound.
+        const remaining = budgetMs > 0 ? budgetMs - (t0 - verifyStartedAt) : Infinity
+        const cap = Math.min(deadlineMs > 0 ? deadlineMs : Infinity, remaining)
+        meta = Number.isFinite(cap)
           ? await Promise.race([
             attempt,
-            new Promise(resolve => setTimeout(() => { timedOut = true; resolve(null) }, deadlineMs))
+            new Promise(resolve => setTimeout(() => { timedOut = true; resolve(null) }, Math.max(cap, 0)))
           ])
           : await attempt
         verifyMs = Date.now() - t0
@@ -846,9 +908,18 @@ export default class SwarmScout {
       // guards below are load-bearing:
       //
       //   verify         - we actually tried; `verify: false` proves nothing
+      //   !outOfBudget   - this candidate's turn came; the batch budget did
+      //                    not expire before we asked anyone
       //   !timedOut      - we finished asking, rather than gave up
       //   peers >= N     - we asked a real sample, not one unlucky address
-      const refuted = verify && !meta?.ok && !timedOut && peers.length >= REFUTATION_MIN_PEERS
+      //
+      // `!outOfBudget` is the one that looks redundant and is not. Without
+      // it, a candidate dropped by the batch budget arrives here with
+      // `meta` null, `timedOut` false and a full peer list, which satisfies
+      // every other guard — so the single cheapest way to refute a healthy
+      // swarm would be to pass a budget too small to reach it.
+      const refuted = verify && !outOfBudget && !meta?.ok && !timedOut &&
+        peers.length >= REFUTATION_MIN_PEERS
 
       return {
         ...r,
@@ -869,6 +940,13 @@ export default class SwarmScout {
         // where every peer was asked and refused. Callers re-probing on a
         // schedule should not count the first as evidence of anything.
         verifyTimedOut: timedOut,
+        // Whether a peer was asked at all. False means `verify` was off or
+        // the batch budget ran out before this candidate's turn — in both
+        // cases the verdict is what ranking alone could establish, and
+        // `refuted` is necessarily false. A caller must not read that as
+        // "checked and found nothing".
+        verifyAttempted: verify && peers.length > 0 && !outOfBudget,
+        verifySkipped: outOfBudget ? 'budget' : null,
         verifyMs,
         meta: meta?.ok
           ? { name: meta.name, size: meta.size, files: meta.files, paths: meta.paths }
