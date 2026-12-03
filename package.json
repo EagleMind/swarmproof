@@ -1,6 +1,6 @@
 {
   "name": "swarmproof",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "BitTorrent swarm verification and peer discovery: rank candidate swarms, prove them by asking a peer for the torrent, and stream the winner. Library + HTTP API.",
   "keywords": [
     "bittorrent",
@@ -52,7 +52,9 @@
     "locality.js",
     "score.js",
     "rules/banned-keywords.json",
-    "ARCHITECTURE.md"
+    "ARCHITECTURE.md",
+    "VERDICTS.md",
+    "MEASUREMENTS.md"
   ],
   "engines": {
     "node": ">=18"
